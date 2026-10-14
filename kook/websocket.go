@@ -230,6 +230,7 @@ func mergeWebSocketOptions(defaults, override WebSocketOptions) WebSocketOptions
 }
 
 // OnMessage 注册普通消息处理器。
+// 消息按类型精确匹配；接收文字消息时应同时注册 MessageTypeText 和 MessageTypeKMD。
 func (ws *WebSocketClient) OnMessage(eventType MessageType, handler MessageEventHandler) {
 	ws.dispatcher.onMessage(eventType, handler)
 }

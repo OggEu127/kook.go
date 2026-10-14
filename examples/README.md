@@ -33,7 +33,7 @@ export KOOK_TOKEN="你的机器人令牌"
 **主要特性**:
 - 获取机器人基本信息
 - 建立WebSocket连接
-- 监听文本消息事件
+- 同时监听文本（type=1）和 KMarkdown（type=9）消息事件
 - 自动回复"ping"消息为"pong"
 - 优雅关闭处理
 
@@ -178,6 +178,10 @@ go run main.go
 
 ## 通用说明
 
+### 消息类型
+
+KOOK 客户端发送的文本是 KMarkdown（`type=9`）。`simple_bot`、`advanced_bot` 和 `webhook_bot` 都为 `MessageTypeText`（1）与 `MessageTypeKMD`（9）注册同一个处理器，避免漏掉客户端消息。`TextContent()` 返回原始字符串，保留 KMarkdown 标记。
+
 ### 错误处理
 
 所有示例都包含完善的错误处理：
@@ -212,7 +216,7 @@ if err != nil {
 ### 常见问题
 
 **Q: 机器人无法接收消息？**
-A: 检查机器人是否已加入服务器，是否有查看频道的权限
+A: 检查机器人是否已加入服务器、是否有查看频道的权限，以及是否注册了 `MessageTypeKMD`（9）处理器；只监听 `MessageTypeText`（1）无法接收客户端发送的 KMarkdown 消息。
 
 **Q: API调用返回403错误？**
 A: 检查机器人Token是否正确，是否有执行该操作的权限

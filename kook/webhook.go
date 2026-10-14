@@ -235,6 +235,8 @@ func newWebhookHandler(client *Client, encryptKey, verifyToken string, options .
 	return handler, nil
 }
 
+// OnMessage 注册普通消息处理器。
+// 消息按类型精确匹配；接收文字消息时应同时注册 MessageTypeText 和 MessageTypeKMD。
 func (wh *WebhookHandler) OnMessage(eventType MessageType, handler MessageEventHandler) {
 	wh.dispatcher.onMessage(eventType, handler)
 }

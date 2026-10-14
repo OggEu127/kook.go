@@ -36,8 +36,8 @@ func main() {
 	// 创建WebSocket客户端
 	ws := kook.NewWebSocketClient(client, false)
 
-	// 注册消息事件处理器
-	ws.OnMessage(kook.MessageTypeText, func(event *kook.MessageEvent) {
+	// 文本和客户端发送的 KMarkdown 消息共用处理器。
+	messageHandler := func(event *kook.MessageEvent) {
 		content, err := event.TextContent()
 		if err != nil {
 			log.Printf("解析消息失败: %v", err)
@@ -60,7 +60,9 @@ func main() {
 				log.Printf("发送消息失败: %v", err)
 			}
 		}
-	})
+	}
+	ws.OnMessage(kook.MessageTypeText, messageHandler)
+	ws.OnMessage(kook.MessageTypeKMD, messageHandler)
 
 	// 连接WebSocket
 	if err := ws.Connect(); err != nil {

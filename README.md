@@ -43,6 +43,8 @@ log.Printf("bot: %s (%s)", me.Username, me.ID)
 
 普通消息按 `MessageType` 分发，系统事件按 `extra.type` 中的 `SystemEventType` 分发：
 
+KOOK 客户端发送的文本是 KMarkdown（`type=9`）。接收文字消息时，应同时注册 `MessageTypeText`（1）和 `MessageTypeKMD`（9）。
+
 ```go
 ws, err := kook.NewWebSocketClientWithError(client, false)
 if err != nil {
@@ -50,12 +52,14 @@ if err != nil {
 }
 defer func() { _ = ws.Close() }()
 
-ws.OnMessage(kook.MessageTypeText, func(event *kook.MessageEvent) {
+messageHandler := func(event *kook.MessageEvent) {
 	content, err := event.TextContent()
 	if err == nil {
 		log.Println(content)
 	}
-})
+}
+ws.OnMessage(kook.MessageTypeText, messageHandler)
+ws.OnMessage(kook.MessageTypeKMD, messageHandler)
 
 if err := ws.Connect(); err != nil {
 	log.Fatal(err)

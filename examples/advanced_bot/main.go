@@ -26,8 +26,8 @@ func main() {
 	// 创建WebSocket客户端
 	wsClient := kook.NewWebSocketClient(client, false)
 
-	// 设置消息处理器
-	wsClient.OnMessage(kook.MessageTypeText, func(event *kook.MessageEvent) {
+	// 文本和客户端发送的 KMarkdown 消息共用命令处理器。
+	messageHandler := func(event *kook.MessageEvent) {
 		var extra messageExtra
 		if err := event.DecodeExtra(&extra); err != nil {
 			log.Printf("解析消息扩展字段失败: %v", err)
@@ -103,7 +103,9 @@ func main() {
 				sendReply(client, channelID, "你好！我是KOOK机器人，输入 !help 查看可用命令。")
 			}
 		}
-	})
+	}
+	wsClient.OnMessage(kook.MessageTypeText, messageHandler)
+	wsClient.OnMessage(kook.MessageTypeKMD, messageHandler)
 
 	// 连接WebSocket
 	log.Println("正在连接KOOK WebSocket...")

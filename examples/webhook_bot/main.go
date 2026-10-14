@@ -38,8 +38,8 @@ func main() {
 		log.Fatalf("创建Webhook处理器失败: %v", err)
 	}
 
-	// 注册消息事件处理器
-	webhook.OnMessage(kook.MessageTypeText, func(event *kook.MessageEvent) {
+	// 文本和客户端发送的 KMarkdown 消息共用处理器。
+	messageHandler := func(event *kook.MessageEvent) {
 		content, err := event.TextContent()
 		if err != nil {
 			log.Printf("解析消息失败: %v", err)
@@ -62,7 +62,9 @@ func main() {
 				log.Printf("发送消息失败: %v", err)
 			}
 		}
-	})
+	}
+	webhook.OnMessage(kook.MessageTypeText, messageHandler)
+	webhook.OnMessage(kook.MessageTypeKMD, messageHandler)
 
 	// 启动Webhook服务器
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
