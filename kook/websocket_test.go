@@ -260,7 +260,6 @@ func TestWebSocketBackgroundReconnectContinuesPastInitialAttemptLimit(t *testing
 		ReconnectMaxDelay:     2 * time.Millisecond,
 	})
 	defer func() { _ = ws.Close() }()
-	ws.maxReconnects = 1
 
 	ws.attemptReconnect()
 	require.True(t, ws.IsConnected())

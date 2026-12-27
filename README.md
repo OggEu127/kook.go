@@ -13,10 +13,16 @@
 ## 安装
 
 ```bash
-go get github.com/OggEu127/kook.go@v1.2.0
+go get github.com/OggEu127/kook.go@v1.3.1
 ```
 
 README 描述当前分支。使用已发布版本时，建议固定版本号，并以对应 Git tag 中的文档为准。
+
+## 连接与限流
+
+`Connect()` 在网关不可用时持续重试，可从其他协程调用 `ws.Close()` 停止。断线后默认间隔 8、16 秒尝试恢复，失败后重新获取 Gateway，退避上限为 60 秒。收到服务端重连信令时清空会话。离线事件在 Resume ACK 后派发，缓冲上限由 `MaxEventBuffer` 控制。
+
+客户端在本地令牌桶之外按服务端 Bucket 和全局配额等待。重试取 Reset 和 Retry-After 的较长值。可用请求 context 限制等待时间。
 
 ## 快速开始
 

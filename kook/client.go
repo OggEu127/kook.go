@@ -22,7 +22,7 @@ const (
 	// Version API版本
 	Version = "v3"
 	// SDKVersion SDK语义化版本
-	SDKVersion = "1.3.0"
+	SDKVersion = "1.3.1"
 	// UserAgent 用户代理
 	UserAgent = "KOOK-Go-SDK/" + SDKVersion
 )
@@ -419,6 +419,7 @@ func (c *Client) doSingleBinaryRequest(ctx context.Context, method, endpoint str
 		return nil, fmt.Errorf("请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	c.rateLimiter.ObserveResponse(endpoint, resp)
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		c.logger.WithFields(logrus.Fields{"method": method, "url": sanitizedURL(requestURL), "status": resp.StatusCode}).Error("读取二进制API响应失败")
@@ -514,6 +515,7 @@ func (c *Client) doSingleMultipartRequest(ctx context.Context, endpoint string, 
 		return nil, fmt.Errorf("请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	c.rateLimiter.ObserveResponse(endpoint, resp)
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -546,7 +548,7 @@ func (c *Client) doSingleMultipartRequest(ctx context.Context, endpoint string, 
 		if requestID := resp.Header.Get("X-Request-Id"); requestID != "" {
 			err = err.WithRequestID(requestID)
 		}
-		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); retryAfter > 0 {
+		if retryAfter := ExtractRetryAfter(resp); retryAfter > 0 {
 			err = err.WithRetryAfter(retryAfter)
 		}
 		c.logger.WithFields(logrus.Fields{"method": http.MethodPost, "url": sanitizedURL(requestURL), "status": resp.StatusCode, "request_id": resp.Header.Get("X-Request-Id"), "bytes": len(respBody)}).Errorf("multipart API返回错误")
@@ -618,6 +620,7 @@ func (c *Client) doSingleRequest(ctx context.Context, method, endpoint string, p
 		return nil, fmt.Errorf("请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	c.rateLimiter.ObserveResponse(endpoint, resp)
 
 	// 读取响应
 	respBody, err := io.ReadAll(resp.Body)
@@ -658,7 +661,7 @@ func (c *Client) doSingleRequest(ctx context.Context, method, endpoint string, p
 		}
 
 		// 从响应头中提取重试延迟
-		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); retryAfter > 0 {
+		if retryAfter := ExtractRetryAfter(resp); retryAfter > 0 {
 			err = err.WithRetryAfter(retryAfter)
 		}
 
@@ -677,11 +680,17 @@ func sanitizedURL(rawURL string) string {
 	if err != nil {
 		return "[INVALID URL]"
 	}
+	isInviteesEndpoint := strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/invite/invitees")
 	query := u.Query()
 	for key := range query {
-		switch strings.ToLower(key) {
+		lowerKey := strings.ToLower(key)
+		switch lowerKey {
 		case "access_token", "token", "code", "client_secret", "ticket", "session_id", "gateway_token", "authorization":
 			query.Set(key, "[REDACTED]")
+		case "id", "invite_url":
+			if isInviteesEndpoint {
+				query.Set(key, "[REDACTED]")
+			}
 		}
 	}
 	u.RawQuery = query.Encode()

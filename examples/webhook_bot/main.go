@@ -34,7 +34,7 @@ func main() {
 	log.Printf("机器人启动成功: %s#%s", user.Username, user.IdentifyNum)
 
 	// 创建Webhook处理器
-	webhook, err := kook.NewWebhookHandlerWithError(client, "", verifyToken)
+	webhook, err := kook.NewWebhookHandlerWithError(client, encryptKey, verifyToken)
 	if err != nil {
 		log.Fatalf("创建Webhook处理器失败: %v", err)
 	}

@@ -135,8 +135,20 @@ func decodeIntSlice(data json.RawMessage) ([]int, error) {
 	return result, nil
 }
 
+// KPMVIP 用户在 KPM 服务器中的 VIP 信息。
+type KPMVIP struct {
+	Exp      int64  `json:"exp"`
+	Discount int    `json:"discount"`
+	Icon     string `json:"icon"`
+	Text     string `json:"text"`
+	Level    int    `json:"level"`
+}
+
 // User 用户信息
 type User struct {
+	Intent           int64        `json:"intent"`
+	KPMVIP           *KPMVIP      `json:"kpm_vip"`
+	WealthLevel      int          `json:"wealth_level"`
 	ID               string       `json:"id"`
 	Username         string       `json:"username"`
 	IdentifyNum      string       `json:"identify_num"`
@@ -774,9 +786,11 @@ type MentionPart struct {
 
 // MentionRolePart 提及角色信息
 type MentionRolePart struct {
-	RoleID int    `json:"role_id"`
-	Name   string `json:"name"`
-	Color  int    `json:"color"`
+	Position    int    `json:"position"`
+	Permissions int64  `json:"permissions"`
+	RoleID      int    `json:"role_id"`
+	Name        string `json:"name"`
+	Color       int    `json:"color"`
 }
 
 // Gateway 网关信息
