@@ -405,6 +405,7 @@ func (ws *WebSocketClient) doConnect() error {
 	}
 	ws.conn = conn
 	ws.isConnected = true
+	ws.client.Ecosystem.gatewayConnected()
 	ws.connMu.Unlock()
 	ws.startHeartbeat()
 
@@ -528,6 +529,7 @@ func (ws *WebSocketClient) Close() error {
 		ws.stopGapTimer()
 		ws.clearPendingPing()
 		closeErr = ws.closeActiveConnection()
+		ws.client.Ecosystem.unregisterIfIdle()
 	})
 	return closeErr
 }
@@ -545,6 +547,9 @@ func (ws *WebSocketClient) handleMessages(conn *websocket.Conn) {
 		ws.connMu.Lock()
 		if ws.conn == conn {
 			ws.conn = nil
+			if ws.isConnected {
+				ws.client.Ecosystem.gatewayDisconnected()
+			}
 			ws.isConnected = false
 		}
 		ws.connMu.Unlock()
@@ -1161,6 +1166,9 @@ func (ws *WebSocketClient) closeActiveConnection() error {
 	ws.connMu.Lock()
 	conn := ws.conn
 	ws.conn = nil
+	if ws.isConnected {
+		ws.client.Ecosystem.gatewayDisconnected()
+	}
 	ws.isConnected = false
 	ws.connMu.Unlock()
 	if conn != nil {
