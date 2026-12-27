@@ -20,25 +20,29 @@ import (
 
 // WebSocketOptions WebSocket客户端配置。
 type WebSocketOptions struct {
-	ReadLimit         int64
-	ReadTimeout       time.Duration
-	HelloTimeout      time.Duration
-	PongTimeout       time.Duration
-	MaxEventBuffer    int
-	EventBufferTTL    time.Duration
-	DispatchQueueSize int
+	ReconnectInitialDelay time.Duration
+	ReconnectMaxDelay     time.Duration
+	ReadLimit             int64
+	ReadTimeout           time.Duration
+	HelloTimeout          time.Duration
+	PongTimeout           time.Duration
+	MaxEventBuffer        int
+	EventBufferTTL        time.Duration
+	DispatchQueueSize     int
 }
 
 // DefaultWebSocketOptions 返回默认WebSocket配置。
 func DefaultWebSocketOptions() WebSocketOptions {
 	return WebSocketOptions{
-		ReadLimit:         8 << 20,
-		ReadTimeout:       90 * time.Second,
-		HelloTimeout:      6 * time.Second,
-		PongTimeout:       6 * time.Second,
-		MaxEventBuffer:    1024,
-		EventBufferTTL:    30 * time.Second,
-		DispatchQueueSize: 256,
+		ReconnectInitialDelay: 2 * time.Second,
+		ReconnectMaxDelay:     60 * time.Second,
+		ReadLimit:             8 << 20,
+		ReadTimeout:           90 * time.Second,
+		HelloTimeout:          6 * time.Second,
+		PongTimeout:           6 * time.Second,
+		MaxEventBuffer:        1024,
+		EventBufferTTL:        30 * time.Second,
+		DispatchQueueSize:     256,
 	}
 }
 
@@ -82,19 +86,16 @@ type WebSocketClient struct {
 	heartbeatMu     sync.Mutex
 	gatewayURL      string
 	reconnectCount  int
-	maxReconnects   int
-	reconnectDelay  time.Duration
 	isConnected     bool
 	connMu          sync.RWMutex
 	writeMu         sync.Mutex
 	options         WebSocketOptions
 	pendingPingSN   int
-	pendingPing     bool
+	pendingPing     chan struct{}
 	pendingPingMu   sync.Mutex
 	eventBuffer     map[int]bufferedEvent
 	configErr       error
 	connectMu       sync.Mutex
-	connecting      bool
 	closeOnce       sync.Once
 	gapTimerMu      sync.Mutex
 	gapTimer        *time.Timer
@@ -163,15 +164,13 @@ func newWebSocketClient(client *Client, compress bool, options ...WebSocketOptio
 	ctx, cancel := context.WithCancel(context.Background())
 	wsOptions := DefaultWebSocketOptions()
 	ws := &WebSocketClient{
-		client:         client,
-		dispatcher:     newEventDispatcher(),
-		ctx:            ctx,
-		cancel:         cancel,
-		compress:       compress,
-		maxReconnects:  10,
-		reconnectDelay: 5 * time.Second,
-		options:        wsOptions,
-		eventBuffer:    make(map[int]bufferedEvent),
+		client:      client,
+		dispatcher:  newEventDispatcher(),
+		ctx:         ctx,
+		cancel:      cancel,
+		compress:    compress,
+		options:     wsOptions,
+		eventBuffer: make(map[int]bufferedEvent),
 	}
 	if len(options) > 1 {
 		cancel()
@@ -195,6 +194,9 @@ func newWebSocketClient(client *Client, compress bool, options ...WebSocketOptio
 }
 
 func validateWebSocketOptions(options WebSocketOptions) error {
+	if options.ReconnectInitialDelay <= 0 || options.ReconnectMaxDelay < options.ReconnectInitialDelay || options.ReconnectMaxDelay > time.Minute {
+		return fmt.Errorf("重连间隔必须大于0且不超过60秒，最大值不得小于初始值")
+	}
 	if options.ReadLimit <= 0 || options.ReadTimeout <= 0 || options.HelloTimeout <= 0 || options.PongTimeout <= 0 {
 		return fmt.Errorf("WebSocket读取和超时配置必须大于0")
 	}
@@ -225,6 +227,12 @@ func mergeWebSocketOptions(defaults, override WebSocketOptions) WebSocketOptions
 	}
 	if override.DispatchQueueSize != 0 {
 		defaults.DispatchQueueSize = override.DispatchQueueSize
+	}
+	if override.ReconnectInitialDelay != 0 {
+		defaults.ReconnectInitialDelay = override.ReconnectInitialDelay
+	}
+	if override.ReconnectMaxDelay != 0 {
+		defaults.ReconnectMaxDelay = override.ReconnectMaxDelay
 	}
 	return defaults
 }
@@ -257,7 +265,8 @@ func (ws *WebSocketClient) OnEvent(eventType int, handler EventHandler) {
 	})
 }
 
-// Connect 连接到WebSocket网关
+// Connect 连接到WebSocket网关，失败时持续指数退避重试（最多等待60秒）。
+// 调用 Close 可取消连接、握手和重试等待。
 func (ws *WebSocketClient) Connect() error {
 	if ws == nil {
 		return fmt.Errorf("WebSocket客户端不能为空")
@@ -265,58 +274,79 @@ func (ws *WebSocketClient) Connect() error {
 	if ws.configErr != nil {
 		return ws.configErr
 	}
-	ws.connectMu.Lock()
-	if ws.IsConnected() {
-		ws.connectMu.Unlock()
-		return nil
-	}
-	if ws.connecting {
-		ws.connectMu.Unlock()
+	if !ws.connectMu.TryLock() {
 		return fmt.Errorf("WebSocket正在连接")
+	}
+	defer ws.connectMu.Unlock()
+	if ws.IsConnected() {
+		return nil
 	}
 	ws.stateMu.RLock()
 	reconnecting := ws.reconnecting
 	ws.stateMu.RUnlock()
 	if reconnecting {
-		ws.connectMu.Unlock()
 		return fmt.Errorf("WebSocket正在重连")
 	}
-	if ws.ctx.Err() != nil {
-		ws.connectMu.Unlock()
-		return ws.ctx.Err()
-	}
-	ws.connecting = true
-	ws.connectMu.Unlock()
-	defer func() {
-		ws.connectMu.Lock()
-		ws.connecting = false
-		ws.connectMu.Unlock()
-	}()
-	return ws.connectWithRetry()
+	return ws.retryConnections(false)
 }
 
-// connectWithRetry 带重试的连接
-func (ws *WebSocketClient) connectWithRetry() error {
-	for attempts := 0; attempts <= ws.maxReconnects; attempts++ {
-		err := ws.doConnect()
-		if err == nil {
+// retryConnections tries the previous session twice, then obtains fresh gateways
+// indefinitely. Close cancels both requests and backoff waits.
+func (ws *WebSocketClient) retryConnections(reconnecting bool) error {
+	attempt := 1
+	if reconnecting && ws.resumeGatewayURL() != "" {
+		attempt = 3 // Resume attempts are spaced by 8 and 16 seconds.
+	}
+	resumeAttempts := 0
+	for ws.ctx.Err() == nil {
+		if reconnecting {
+			timer := time.NewTimer(websocketReconnectDelay(ws.options.ReconnectInitialDelay, ws.options.ReconnectMaxDelay, attempt))
+			select {
+			case <-ws.ctx.Done():
+				timer.Stop()
+				return ws.ctx.Err()
+			case <-timer.C:
+			}
+			attempt++
+		}
+		resuming := ws.resumeGatewayURL() != ""
+		ws.incrementReconnectCount()
+		if ws.client.closed.Load() {
+			return ErrClientClosed
+		}
+		if err := ws.doConnect(); err == nil {
 			ws.setReconnectCount(0)
 			return nil
 		}
-
-		ws.client.logger.Errorf("WebSocket连接失败，尝试 %d/%d", attempts+1, ws.maxReconnects+1)
-
-		if attempts < ws.maxReconnects {
-			select {
-			case <-ws.ctx.Done():
-				return ws.ctx.Err()
-			case <-time.After(ws.reconnectDelay * time.Duration(attempts+1)):
-				// 指数退避
+		ws.stopHeartbeat()
+		ws.invalidateGeneration(ws.getGeneration())
+		if resuming {
+			resumeAttempts++
+			if resumeAttempts >= 2 {
+				ws.resetSessionStateForFreshReconnect()
 			}
 		}
+		ws.client.logger.Warn("WebSocket连接失败，将退避重试")
+		reconnecting = true
 	}
+	return ws.ctx.Err()
+}
 
-	return fmt.Errorf("WebSocket连接失败，已达到最大重试次数")
+func websocketReconnectDelay(initialDelay, maxDelay time.Duration, attempt int) time.Duration {
+	if attempt <= 1 || initialDelay >= maxDelay {
+		return initialDelay
+	}
+	delay := initialDelay
+	for current := 1; current < attempt; current++ {
+		if delay >= maxDelay || delay > maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	if delay > maxDelay {
+		return maxDelay
+	}
+	return delay
 }
 
 // doConnect 执行实际连接
@@ -353,12 +383,21 @@ func (ws *WebSocketClient) doConnect() error {
 	if err != nil {
 		return fmt.Errorf("WebSocket连接失败: %w", err)
 	}
+	stopClose := context.AfterFunc(ws.ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	ws.activateConnectionGeneration()
+	generation := ws.getGeneration()
 	if err := ws.waitHello(conn); err != nil {
 		_ = conn.Close()
 		return err
 	}
 
 	ws.connMu.Lock()
+	if generation != ws.getGeneration() {
+		ws.connMu.Unlock()
+		_ = conn.Close()
+		return fmt.Errorf("恢复事件处理失败，需要重新恢复会话")
+	}
 	if ws.ctx.Err() != nil {
 		ws.connMu.Unlock()
 		_ = conn.Close()
@@ -367,7 +406,7 @@ func (ws *WebSocketClient) doConnect() error {
 	ws.conn = conn
 	ws.isConnected = true
 	ws.connMu.Unlock()
-	ws.activateConnectionGeneration()
+	ws.startHeartbeat()
 
 	ws.client.logger.Info("WebSocket连接成功")
 
@@ -388,32 +427,62 @@ func (ws *WebSocketClient) waitHello(conn *websocket.Conn) error {
 		_ = conn.SetReadDeadline(time.Now().Add(ws.options.HelloTimeout))
 	}
 
-	msg, err := ws.readWebSocketMessage(conn)
-	if err != nil {
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return fmt.Errorf("等待Hello消息超时: %w", err)
+	resuming := ws.getSessionID() != ""
+	var replay []*WebSocketMessage
+	for {
+		msg, err := ws.readWebSocketMessage(conn)
+		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				return fmt.Errorf("等待握手消息超时: %w", err)
+			}
+			return fmt.Errorf("读取握手消息失败: %w", err)
 		}
-		return fmt.Errorf("读取Hello消息失败: %w", err)
+		switch msg.S {
+		case SignalPing:
+			if err := conn.WriteJSON(WebSocketMessage{S: SignalPong, SN: msg.SN}); err != nil {
+				return err
+			}
+			continue
+		case SignalPong:
+			continue
+		case SignalEvent:
+			if !resuming {
+				return fmt.Errorf("Hello之前收到事件")
+			}
+			if len(replay) >= ws.options.MaxEventBuffer {
+				return ErrEventBufferFull
+			}
+			replay = append(replay, msg)
+			continue
+		case SignalHello:
+			if err := ws.handleHello(msg); err != nil {
+				return err
+			}
+			if resuming {
+				continue
+			}
+		case SignalResumeAck:
+			if !resuming {
+				return fmt.Errorf("收到ResumeAck但本地会话为空")
+			}
+			if err := ws.handleResumeAck(msg); err != nil {
+				return err
+			}
+			for _, event := range replay {
+				if err := ws.handleEvent(event); err != nil {
+					return err
+				}
+			}
+		case SignalReconnect:
+			ws.resetSessionStateForFreshReconnect()
+			return fmt.Errorf("服务器拒绝恢复会话，需重新获取gateway")
+		default:
+			return fmt.Errorf("握手期间收到意外信令=%d", msg.S)
+		}
+		ws.refreshReadDeadline(conn)
+		return nil
 	}
-	switch msg.S {
-	case SignalHello:
-		if err := ws.handleHello(msg); err != nil {
-			return err
-		}
-	case SignalResumeAck:
-		if ws.getSessionID() == "" {
-			return fmt.Errorf("收到ResumeAck但本地会话为空")
-		}
-		if err := ws.handleResumeAck(msg); err != nil {
-			return err
-		}
-		ws.startHeartbeat()
-	default:
-		return fmt.Errorf("首个WebSocket消息信令=%d，期望Hello或ResumeAck信令", msg.S)
-	}
-	ws.refreshReadDeadline(conn)
-	return nil
 }
 
 func (ws *WebSocketClient) refreshReadDeadline(conn *websocket.Conn) {
@@ -429,7 +498,7 @@ func (ws *WebSocketClient) resumeGatewayURL() string {
 	sessionID := ws.sessionID
 	sn := ws.sn
 	ws.stateMu.RUnlock()
-	if gatewayURL == "" || sessionID == "" || sn <= 0 {
+	if gatewayURL == "" || sessionID == "" || sn < 0 {
 		return ""
 	}
 
@@ -531,18 +600,10 @@ func (ws *WebSocketClient) readWebSocketMessage(conn *websocket.Conn) (*WebSocke
 // attemptReconnect 尝试重连
 func (ws *WebSocketClient) attemptReconnect() {
 	ws.connectMu.Lock()
-	if ws.connecting {
-		ws.connectMu.Unlock()
+	defer ws.connectMu.Unlock()
+	if ws.IsConnected() {
 		return
 	}
-	ws.connecting = true
-	ws.connectMu.Unlock()
-	defer func() {
-		ws.connectMu.Lock()
-		ws.connecting = false
-		ws.connectMu.Unlock()
-	}()
-
 	ws.stateMu.Lock()
 	ws.reconnecting = true
 	ws.stateMu.Unlock()
@@ -552,28 +613,7 @@ func (ws *WebSocketClient) attemptReconnect() {
 		ws.stateMu.Unlock()
 	}()
 
-	for ws.ctx.Err() == nil {
-		reconnectCount := ws.incrementReconnectCount()
-		if reconnectCount > ws.maxReconnects {
-			ws.client.logger.Error("已达到最大重连次数，停止重连")
-			return
-		}
-		ws.client.logger.Infof("开始第 %d 次重连尝试", reconnectCount)
-
-		select {
-		case <-time.After(ws.reconnectDelay * time.Duration(reconnectCount)):
-		case <-ws.ctx.Done():
-			return
-		}
-
-		if err := ws.doConnect(); err != nil {
-			ws.client.logger.Error("重连失败")
-			continue
-		}
-		ws.client.logger.Info("重连成功")
-		ws.setReconnectCount(0)
-		return
-	}
+	_ = ws.retryConnections(true)
 }
 
 // IsConnected 检查连接状态
@@ -767,7 +807,7 @@ func (ws *WebSocketClient) runEventDispatcher() {
 			})
 			if err != nil {
 				ws.client.logger.Error("分发WebSocket事件失败")
-				if queued.ordered {
+				if queued.ordered && queued.generation == ws.getGeneration() {
 					if ws.IsConnected() {
 						ws.markReconnectPending()
 					}
@@ -775,8 +815,12 @@ func (ws *WebSocketClient) runEventDispatcher() {
 					_ = ws.closeActiveConnection()
 				}
 			}
-			if err == nil && queued.ordered && queued.generation == ws.getGeneration() {
-				ws.setSN(queued.event.SN)
+			if err == nil && queued.ordered {
+				ws.stateMu.Lock()
+				if queued.generation == ws.generation && queued.event.SN > ws.sn {
+					ws.sn = queued.event.SN
+				}
+				ws.stateMu.Unlock()
 			}
 		}
 	}
@@ -797,7 +841,6 @@ func (ws *WebSocketClient) handleHello(msg *WebSocketMessage) error {
 
 	ws.setSessionID(hello.SessionID)
 	ws.client.logger.Info("WebSocket会话建立成功")
-	ws.startHeartbeat()
 
 	return nil
 }
@@ -838,6 +881,18 @@ func (ws *WebSocketClient) handleReconnect(msg *WebSocketMessage) error {
 
 // handleResumeAck 处理重连确认消息
 func (ws *WebSocketClient) handleResumeAck(msg *WebSocketMessage) error {
+	var ack struct {
+		SessionID string `json:"session_id"`
+	}
+	if len(msg.D) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(msg.D, &ack); err != nil {
+		return fmt.Errorf("解析ResumeAck失败: %w", err)
+	}
+	if ack.SessionID != "" {
+		ws.setSessionID(ack.SessionID)
+	}
 	ws.client.logger.Info("重连成功")
 	return nil
 }
@@ -864,39 +919,59 @@ func (ws *WebSocketClient) startHeartbeat() {
 			}
 		}()
 
-		consecutiveFailures := 0
-		const maxFailures = 3
-
 		for {
 			select {
 			case <-heartbeatCtx.Done():
 				return
 			case <-ticker.C:
-				ping := WebSocketMessage{
-					S:  SignalPing,
-					SN: ws.getSN(),
-				}
-
-				if err := ws.sendMessage(&ping); err != nil {
-					consecutiveFailures++
-					ws.client.logger.Errorf("发送心跳失败 (%d/%d)", consecutiveFailures, maxFailures)
-
-					if consecutiveFailures >= maxFailures {
-						ws.client.logger.Error("连续心跳失败，触发重连")
-						ws.markReconnectPending()
-						_ = ws.closeActiveConnection()
-						return
-					}
-				} else {
-					ws.trackPendingPing(ping.SN)
-					if consecutiveFailures > 0 {
-						ws.client.logger.Info("心跳恢复正常")
-					}
-					consecutiveFailures = 0
+				if !ws.checkHeartbeat(heartbeatCtx) {
+					return
 				}
 			}
 		}
 	}()
+}
+
+// checkHeartbeat 在同一连接上补发两次 Ping。提前登记以免漏掉快速返回的 Pong。
+func (ws *WebSocketClient) checkHeartbeat(ctx context.Context) bool {
+	ws.connMu.RLock()
+	conn := ws.conn
+	ws.connMu.RUnlock()
+	if conn == nil {
+		return false
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		sn := ws.getSN()
+		pong := ws.trackPendingPing(sn)
+		ws.writeMu.Lock()
+		_ = conn.SetWriteDeadline(time.Now().Add(ws.options.PongTimeout))
+		err := conn.WriteJSON(WebSocketMessage{S: SignalPing, SN: sn})
+		_ = conn.SetWriteDeadline(time.Time{})
+		ws.writeMu.Unlock()
+		if err != nil {
+			break
+		}
+		timeout := ws.options.PongTimeout
+		if attempt < 2 {
+			timeout += websocketReconnectDelay(ws.options.ReconnectInitialDelay, ws.options.ReconnectMaxDelay, attempt+1)
+		}
+		timer := time.NewTimer(timeout)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-pong:
+			timer.Stop()
+			return true
+		case <-timer.C:
+		}
+	}
+	// 仅关闭本轮探测的连接，由读协程启动恢复。
+	_ = conn.Close()
+	return false
 }
 
 func (ws *WebSocketClient) stopHeartbeat() {
@@ -913,43 +988,27 @@ func (ws *WebSocketClient) stopHeartbeat() {
 	ws.clearPendingPing()
 }
 
-func (ws *WebSocketClient) trackPendingPing(sn int) {
+func (ws *WebSocketClient) trackPendingPing(sn int) <-chan struct{} {
 	ws.pendingPingMu.Lock()
+	defer ws.pendingPingMu.Unlock()
 	ws.pendingPingSN = sn
-	ws.pendingPing = true
-	ws.pendingPingMu.Unlock()
-
-	timeout := ws.options.PongTimeout
-	if timeout <= 0 {
-		return
-	}
-
-	time.AfterFunc(timeout, func() {
-		ws.pendingPingMu.Lock()
-		pending := ws.pendingPing && ws.pendingPingSN == sn
-		ws.pendingPingMu.Unlock()
-		if !pending || ws.ctx.Err() != nil {
-			return
-		}
-
-		ws.client.logger.Errorf("WebSocket Pong超时，SN: %d", sn)
-		ws.markReconnectPending()
-		_ = ws.closeActiveConnection()
-	})
+	ws.pendingPing = make(chan struct{})
+	return ws.pendingPing
 }
 
 func (ws *WebSocketClient) clearPendingPing() {
 	ws.pendingPingMu.Lock()
 	ws.pendingPingSN = 0
-	ws.pendingPing = false
+	ws.pendingPing = nil
 	ws.pendingPingMu.Unlock()
 }
 
 func (ws *WebSocketClient) ackPendingPing(sn int) {
 	ws.pendingPingMu.Lock()
-	if ws.pendingPing && (ws.pendingPingSN == sn || sn == 0) {
+	if ws.pendingPing != nil && (ws.pendingPingSN == sn || sn == 0) {
+		close(ws.pendingPing)
 		ws.pendingPingSN = 0
-		ws.pendingPing = false
+		ws.pendingPing = nil
 	}
 	ws.pendingPingMu.Unlock()
 }

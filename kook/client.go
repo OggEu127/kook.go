@@ -22,7 +22,7 @@ const (
 	// Version API版本
 	Version = "v3"
 	// UserAgent 用户代理
-	UserAgent = "KOOK-Go-SDK/1.2.0"
+	UserAgent = "KOOK-Go-SDK/1.3.1"
 )
 
 // TokenType 鉴权类型
@@ -396,6 +396,7 @@ func (c *Client) doSingleBinaryRequest(ctx context.Context, method, endpoint str
 		return nil, fmt.Errorf("请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	c.rateLimiter.ObserveResponse(endpoint, resp)
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		c.logger.WithFields(logrus.Fields{"method": method, "url": sanitizedURL(requestURL), "status": resp.StatusCode}).Error("读取二进制API响应失败")
@@ -491,6 +492,7 @@ func (c *Client) doSingleMultipartRequest(ctx context.Context, endpoint string, 
 		return nil, fmt.Errorf("请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	c.rateLimiter.ObserveResponse(endpoint, resp)
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -523,7 +525,7 @@ func (c *Client) doSingleMultipartRequest(ctx context.Context, endpoint string, 
 		if requestID := resp.Header.Get("X-Request-Id"); requestID != "" {
 			err = err.WithRequestID(requestID)
 		}
-		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); retryAfter > 0 {
+		if retryAfter := ExtractRetryAfter(resp); retryAfter > 0 {
 			err = err.WithRetryAfter(retryAfter)
 		}
 		c.logger.WithFields(logrus.Fields{"method": http.MethodPost, "url": sanitizedURL(requestURL), "status": resp.StatusCode, "request_id": resp.Header.Get("X-Request-Id"), "bytes": len(respBody)}).Errorf("multipart API返回错误")
@@ -595,6 +597,7 @@ func (c *Client) doSingleRequest(ctx context.Context, method, endpoint string, p
 		return nil, fmt.Errorf("请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	c.rateLimiter.ObserveResponse(endpoint, resp)
 
 	// 读取响应
 	respBody, err := io.ReadAll(resp.Body)
@@ -635,7 +638,7 @@ func (c *Client) doSingleRequest(ctx context.Context, method, endpoint string, p
 		}
 
 		// 从响应头中提取重试延迟
-		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); retryAfter > 0 {
+		if retryAfter := ExtractRetryAfter(resp); retryAfter > 0 {
 			err = err.WithRetryAfter(retryAfter)
 		}
 

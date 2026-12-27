@@ -203,13 +203,17 @@ type Logger interface {
 	Errorf(format string, args ...interface{})
 }
 
-// ExtractRetryAfter 从 HTTP 响应头中提取 Retry-After 值
+// ExtractRetryAfter 返回 Retry-After 与 KOOK X-Rate-Limit-Reset 中较长的等待时间。
 func ExtractRetryAfter(resp *http.Response) time.Duration {
 	if resp == nil {
 		return 0
 	}
 
-	return parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+	delay := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+	if reset, err := time.ParseDuration(resp.Header.Get("X-Rate-Limit-Reset") + "s"); err == nil && reset > delay {
+		delay = reset
+	}
+	return delay
 }
 
 func parseRetryAfter(value string, now time.Time) time.Duration {

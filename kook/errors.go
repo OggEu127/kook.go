@@ -212,7 +212,7 @@ func NewKOOKErrorFromResponse(resp *http.Response, body []byte) *KOOKError {
 	}
 
 	// 提取重试延迟
-	if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); retryAfter > 0 {
+	if retryAfter := ExtractRetryAfter(resp); retryAfter > 0 {
 		err.RetryAfter = retryAfter
 	}
 

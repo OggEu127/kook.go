@@ -3,6 +3,9 @@ package kook
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -225,8 +228,19 @@ func (erl *EndpointRateLimiter) getLimiter(endpoint string) (*RateLimiter, error
 	return limiter, nil
 }
 
-// GlobalRateLimiter 全局速率限制器
+type serverRateBucket struct {
+	remaining int
+	limit     int
+	window    time.Duration
+	reset     time.Time
+}
+
+// GlobalRateLimiter 组合本地令牌桶与 KOOK 返回的动态配额。
 type GlobalRateLimiter struct {
+	serverMu        sync.Mutex
+	buckets         map[string]*serverRateBucket
+	routes          map[string]string
+	globalReset     time.Time
 	generalLimiter  *RateLimiter
 	endpointLimiter *EndpointRateLimiter
 	closed          atomic.Bool
@@ -270,13 +284,16 @@ func NewGlobalRateLimiterWithError(config RateLimitConfig) (*GlobalRateLimiter, 
 		general.Close()
 		return nil, fmt.Errorf("端点限流配置无效: %w", err)
 	}
-	return &GlobalRateLimiter{generalLimiter: general, endpointLimiter: endpoint}, nil
+	return &GlobalRateLimiter{generalLimiter: general, endpointLimiter: endpoint, buckets: make(map[string]*serverRateBucket), routes: make(map[string]string)}, nil
 }
 
 // Wait 等待令牌（同时检查全局和端点限制）
 func (grl *GlobalRateLimiter) Wait(ctx context.Context, endpoint string) error {
 	if grl == nil || grl.closed.Load() {
 		return ErrRateLimiterClosed
+	}
+	if err := grl.waitServer(ctx, endpoint, false); err != nil {
+		return err
 	}
 	// 先等待全局限制
 	if err := grl.generalLimiter.Wait(ctx); err != nil {
@@ -287,7 +304,7 @@ func (grl *GlobalRateLimiter) Wait(ctx context.Context, endpoint string) error {
 		grl.generalLimiter.Release()
 		return err
 	}
-	return nil
+	return grl.waitServer(ctx, endpoint, true)
 }
 
 // TryAcquire 尝试获取令牌
@@ -304,6 +321,16 @@ func (grl *GlobalRateLimiter) TryAcquire(endpoint string) bool {
 		grl.generalLimiter.Release()
 		return false
 	}
+	grl.serverMu.Lock()
+	delay := grl.reserveServerLocked(endpoint, time.Now(), true)
+	grl.serverMu.Unlock()
+	if delay > 0 {
+		grl.generalLimiter.Release()
+		if limiter, err := grl.endpointLimiter.getLimiter(endpoint); err == nil {
+			limiter.Release()
+		}
+		return false
+	}
 	return true
 }
 
@@ -317,5 +344,113 @@ func (grl *GlobalRateLimiter) Close() {
 	}
 	if grl.endpointLimiter != nil {
 		grl.endpointLimiter.Close()
+	}
+}
+
+// ObserveResponse updates the shared server limits before the response body is read.
+// Reset is a duration in seconds, not a Unix timestamp.
+func (grl *GlobalRateLimiter) ObserveResponse(endpoint string, resp *http.Response) {
+	if grl == nil || resp == nil {
+		return
+	}
+	now := time.Now()
+	delay := ExtractRetryAfter(resp)
+	remaining, err := strconv.Atoi(resp.Header.Get("X-Rate-Limit-Remaining"))
+	limited := resp.StatusCode == http.StatusTooManyRequests
+	if limited && delay <= 0 {
+		delay = time.Second
+	}
+	grl.serverMu.Lock()
+	defer grl.serverMu.Unlock()
+	key := strings.TrimPrefix(endpoint, "/")
+	if bucket := resp.Header.Get("X-Rate-Limit-Bucket"); bucket != "" {
+		grl.routes[key] = bucket
+	}
+	if bucket := grl.routes[key]; bucket != "" {
+		key = bucket
+	}
+	_, global := resp.Header[http.CanonicalHeaderKey("X-Rate-Limit-Global")]
+	flag := strings.TrimSpace(resp.Header.Get("X-Rate-Limit-Global"))
+	if global && flag != "0" && !strings.EqualFold(flag, "false") && delay > 0 {
+		if reset := now.Add(delay); reset.After(grl.globalReset) {
+			grl.globalReset = reset
+		}
+	}
+	if delay <= 0 || (err != nil && !limited) {
+		return
+	}
+	if limited {
+		remaining = 0
+	}
+	reset := now.Add(delay)
+	limit, _ := strconv.Atoi(resp.Header.Get("X-Rate-Limit-Limit"))
+	window := delay
+	if old := grl.buckets[key]; old != nil && old.reset.After(now) {
+		if limit <= 0 {
+			limit = old.limit
+		}
+		if old.window > window {
+			window = old.window
+		}
+		// Concurrent responses may arrive out of order; never reopen an
+		// exhausted window on the strength of an older response.
+		if old.remaining < remaining {
+			remaining = old.remaining
+		}
+		if old.reset.After(reset) {
+			reset = old.reset
+		}
+	}
+	grl.buckets[key] = &serverRateBucket{remaining: remaining, reset: reset, limit: limit, window: window}
+}
+
+func (grl *GlobalRateLimiter) reserveServerLocked(endpoint string, now time.Time, reserve bool) time.Duration {
+	reset := grl.globalReset
+	key := strings.TrimPrefix(endpoint, "/")
+	if bucket := grl.routes[key]; bucket != "" {
+		key = bucket
+	}
+	bucket := grl.buckets[key]
+	// 重置时限制同时唤醒的请求数，下一次响应会校正窗口。
+	if bucket != nil && !bucket.reset.After(now) && bucket.limit > 0 {
+		bucket.remaining = bucket.limit
+		bucket.reset = now.Add(bucket.window)
+	}
+	if bucket != nil && bucket.reset.After(now) && bucket.remaining <= 0 && bucket.reset.After(reset) {
+		reset = bucket.reset
+	}
+	if reset.After(now) {
+		return reset.Sub(now)
+	}
+	if reserve && bucket != nil && bucket.reset.After(now) && bucket.remaining > 0 {
+		bucket.remaining--
+	}
+	return 0
+}
+
+func (grl *GlobalRateLimiter) waitServer(ctx context.Context, endpoint string, reserve bool) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if grl.closed.Load() {
+			return ErrRateLimiterClosed
+		}
+		grl.serverMu.Lock()
+		delay := grl.reserveServerLocked(endpoint, time.Now(), reserve)
+		grl.serverMu.Unlock()
+		if delay <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-grl.generalLimiter.done:
+			timer.Stop()
+			return ErrRateLimiterClosed
+		case <-timer.C:
+		}
 	}
 }
